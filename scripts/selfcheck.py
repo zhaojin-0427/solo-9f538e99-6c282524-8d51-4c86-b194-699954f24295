@@ -10,6 +10,8 @@
   4. 断在试布内 → 拆回上一道废边再绕（拆下不回用）
   5. 断在试布内 → 报废这块再接（块数不足时给缺口）
   6. 余纱不足 → 无解缺口 + 记录保留
+  7. 试洗对比：完工工单原子领三块、开洗、毫米实测、报损同单补样、
+     缩水率差（百分点）、重报幂等、整轮换单释放未开洗旧样、旧记录可查
 任一断言失败以非零码退出。
 """
 
@@ -161,6 +163,158 @@ def main() -> int:
        and r["gap"]["details"]["gap_cm"] == 160)
     got = client.get(f"/api/orders/{r['id']}").json()
     ok("无解工单记录保留可查", any(e["type"] == "plan_failed" for e in got["events"]))
+
+    # 7. 试洗对比：正常三法 + 报损同单补样 + 缩水率差
+    wash_order = {
+        "title": "自检-试洗对照批次",
+        "required_blocks": 3,
+        "segments": [
+            {"id": "w0", "kind": "waste", "length_cm": 30},
+            {"id": "c1", "kind": "sample", "name": "试布一", "length_cm": 100},
+            {"id": "w1", "kind": "waste", "length_cm": 30},
+            {"id": "c2", "kind": "sample", "name": "试布二", "length_cm": 100},
+            {"id": "w2", "kind": "waste", "length_cm": 30},
+            {"id": "c3", "kind": "sample", "name": "试布三", "length_cm": 100},
+            {"id": "w3", "kind": "waste", "length_cm": 30},
+            {"id": "c4", "kind": "sample", "name": "试布四", "length_cm": 100},
+            {"id": "w4", "kind": "waste", "length_cm": 30},
+            {"id": "c5", "kind": "sample", "name": "试布五", "length_cm": 100},
+            {"id": "w5", "kind": "waste", "length_cm": 30},
+        ],
+        "cones": [
+            {"id": "k1", "length_cm": 160},
+            {"id": "k2", "length_cm": 130},
+            {"id": "k3", "length_cm": 130},
+            {"id": "k4", "length_cm": 130},
+            {"id": "k5", "length_cm": 130},
+        ],
+    }
+
+    def complete_wash_order(body: dict) -> str:
+        o = client.post("/api/orders", json=body).json()
+        assert o["status"] == "in_progress", o.get("gap")
+        for st in o["current_sheet"]["steps"]:
+            rr = client.post(f"/api/orders/{o['id']}/reports",
+                             json={"step_no": st["step_no"], "actual_cm": st["planned_cm"]})
+            assert rr.status_code == 200, rr.text
+        final = client.get(f"/api/orders/{o['id']}").json()
+        assert final["status"] == "completed", final.get("gap")
+        return final["id"]
+
+    woid = complete_wash_order(wash_order)
+    ok("试洗来源工单已完工且有5块未报废试布",
+       client.get(f"/api/wash/orders/{woid}/cloths").json()["claimable_count"] == 5)
+
+    # 领不齐整轮不占样：第 1 步标准单 oid 只有 s1/s2 两块试布（已完工）
+    short = client.post("/api/wash/rounds", json={
+        "original_method": "O", "new_method_1": "N1", "new_method_2": "N2", "order_id": oid})
+    ok("可领试布不足3块时整轮拒绝(NOT_ENOUGH_AVAILABLE_SAMPLES)",
+       short.status_code == 409 and short.json()["error"]["code"] == "NOT_ENOUGH_AVAILABLE_SAMPLES")
+
+    wr = client.post("/api/wash/rounds", json={
+        "title": "自检试洗轮",
+        "original_method": "常规水洗40℃",
+        "new_method_1": "酵素洗35℃",
+        "new_method_2": "低温轻柔25℃",
+        "order_id": woid,
+        "claims": [
+            {"role": "original", "segment_id": "c1"},
+            {"role": "new1", "segment_id": "c2"},
+            {"role": "new2", "segment_id": "c3"},
+        ],
+    })
+    ok("建轮原子领三块并发出WL领样号", wr.status_code == 201
+       and len(wr.json()["claims"]) == 3
+       and all(c["claim_no"].startswith("WL-") for c in wr.json()["claims"]))
+    wrd = wr.json()
+    wrid = wrd["id"]
+    nos = {item["role"]: item["claim_no"] for item in wrd["roles"]}
+
+    # 未开洗先报长度被拒
+    early = client.post(f"/api/wash/claims/{nos['original']}/measurements",
+                        json={"length_before_mm": 1000, "length_after_mm": 970})
+    ok("未登记开洗不能报长度(CLAIM_NOT_STARTED)",
+       early.status_code == 409 and early.json()["error"]["code"] == "CLAIM_NOT_STARTED")
+
+    def wash_report(role: str, before: int, after: int):
+        st = client.post(f"/api/wash/claims/{nos[role]}/start", json={"operator": "自检洗工"})
+        assert st.status_code == 200, st.text
+        mr = client.post(f"/api/wash/claims/{nos[role]}/measurements",
+                         json={"length_before_mm": before, "length_after_mm": after})
+        assert mr.status_code == 200, mr.text
+        return mr.json()
+
+    m0 = wash_report("original", 1000, 970)   # 缩水 3.0%
+    m1 = wash_report("new1", 1000, 980)       # 缩水 2.0% → Δ -1.0pp
+    ok("原洗法/新1实测入账且未提前完工", m0["completed"] is False and m1["completed"] is False)
+
+    # 新2 报损 → 待补；其余号记录不受影响
+    dm = client.post(f"/api/wash/claims/{nos['new2']}/damage",
+                     json={"reason": "自检报损-边角破洞"})
+    ok("报损即停用领样号且角色标待补",
+       dm.status_code == 200 and dm.json()["claim"]["status"] == "damaged"
+       and dm.json()["round"]["pending_roles"] == ["new2"])
+    dm_dup = client.post(f"/api/wash/claims/{nos['new2']}/damage", json={})
+    ok("重复报损幂等", dm_dup.json()["duplicate"] is True)
+
+    # 同单换 c4 补样，沿用其余实测
+    rp = client.post(f"/api/wash/rounds/{wrid}/replenish",
+                     json={"role": "new2", "segment_id": "c4", "reason": "自检补样"})
+    ok("原工单换一块补样成功(201)", rp.status_code == 201 and rp.json()["replacement"]["segment_id"] == "c4")
+    new_no = rp.json()["replacement"]["claim_no"]
+    ok("补样承接同角色且链接旧报损号",
+       rp.json()["replacement"]["replaces_claim_no"] == nos["new2"])
+
+    st = client.post(f"/api/wash/claims/{new_no}/start", json={"operator": "自检洗工"})
+    assert st.status_code == 200, st.text
+    m2r = client.post(f"/api/wash/claims/{new_no}/measurements",
+                      json={"length_before_mm": 1000, "length_after_mm": 960}).json()  # 4.0% → Δ +1.0pp
+    ok("补样实测后三法齐全同单 → 出缩水率差",
+       m2r["completed"] is True
+       and m2r["comparison"]["differences_pp"]["new1_vs_original"]["delta_pp"] == -1.0
+       and m2r["comparison"]["differences_pp"]["new2_vs_original"]["delta_pp"] == 1.0)
+
+    # 重报幂等：每号一份
+    dup = client.post(f"/api/wash/claims/{nos['original']}/measurements",
+                      json={"length_before_mm": 1, "length_after_mm": 1}).json()
+    ok("实测重报幂等且原记录不覆盖",
+       dup["duplicate"] is True and dup["measurement"]["length_after_mm"] == 970)
+
+    # 旧报损号与原领用仍可查
+    oldc = client.get(f"/api/wash/claims/{nos['new2']}").json()
+    ok("旧报损领样号与领用记录仍可查",
+       oldc["claim"]["status"] == "damaged" and oldc["claim"]["segment_id"] == "c3")
+
+    # 整轮换单：在第二张完工工单上建轮，旧 held 未开洗号释放，已开洗/实测号停用占位；
+    # 换入第三张完工工单整轮重领。
+    woid_b = complete_wash_order({**wash_order, "title": "自检-换单旧工单B"})
+    woid_c = complete_wash_order({**wash_order, "title": "自检-换单新工单C"})
+    wr2 = client.post("/api/wash/rounds", json={
+        "original_method": "O", "new_method_1": "N1", "new_method_2": "N2", "order_id": woid_b,
+        "claims": [{"role": r, "segment_id": s}
+                   for r, s in zip(("original", "new1", "new2"), ("c1", "c2", "c3"))],
+    }).json()
+    rid2 = wr2["id"]
+    n2 = {item["role"]: item["claim_no"] for item in wr2["roles"]}
+    client.post(f"/api/wash/claims/{n2['original']}/start", json={})          # 已开洗
+    client.post(f"/api/wash/claims/{n2['new1']}/start", json={})
+    client.post(f"/api/wash/claims/{n2['new1']}/measurements",
+                json={"length_before_mm": 1000, "length_after_mm": 990})     # 已实测
+    # new2 保持 held 未开洗 → 换单后释放
+    sw = client.post(f"/api/wash/rounds/{rid2}/switch-order", json={"order_id": woid_c})
+    ok("整轮换单到另一完工工单成功", sw.status_code == 200 and sw.json()["order_id"] == woid_c)
+    swb = sw.json()
+    ok("换单停用全部旧号且仅未开洗号释放",
+       set(swb["disabled_claim_nos"]) == set(n2.values())
+       and swb["released_unwashed_claim_nos"] == [n2["new2"]])
+    cloths_b = {s["segment_id"]: s for s in client.get(f"/api/wash/orders/{woid_b}/cloths").json()["samples"]}
+    ok("已开洗/实测布不可再领、完好未开洗旧样可再领",
+       cloths_b["c1"]["claimable"] is False and cloths_b["c2"]["claimable"] is False
+       and cloths_b["c3"]["claimable"] is True)
+    old_meas = client.get(f"/api/wash/claims/{n2['new1']}").json()
+    ok("换单后旧实测仍可查",
+       old_meas["claim"]["status"] == "disabled"
+       and old_meas["claim"]["measurement"]["length_after_mm"] == 990)
 
     print(f"\nSELFCHECK OK — {passed} 项关键断言全部通过。DB={os.environ['WEAVING_DB']}")
     return 0

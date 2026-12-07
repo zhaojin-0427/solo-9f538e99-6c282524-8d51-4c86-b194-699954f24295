@@ -146,6 +146,90 @@ CREATE INDEX IF NOT EXISTS idx_cones_order ON cones(order_id, ord);
 CREATE INDEX IF NOT EXISTS idx_steps_order_rev ON steps(order_id, rev, seq_in_rev);
 CREATE INDEX IF NOT EXISTS idx_events_order ON events(order_id, seq);
 CREATE INDEX IF NOT EXISTS idx_windings_order ON windings(order_id);
+
+-- ---------------------------------------------------------------------------
+-- 试洗对比轮次：每轮登记原洗法 + 两种新洗法，从一张【完工工单】领三块未报废试布
+-- （每种洗法一块），凭领样号开洗、报洗前/洗后毫米长度，支持报损补样与整轮换单。
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS wash_rounds (
+    id               TEXT PRIMARY KEY,             -- wr_...
+    round_no         INTEGER NOT NULL UNIQUE,     -- 展示用轮次序号（库内单调）
+    title            TEXT,
+    order_id         TEXT NOT NULL REFERENCES orders(id),  -- 当前来源完工工单（整轮换单后更新）
+    original_method  TEXT NOT NULL,               -- 原洗法名称
+    new_method_1     TEXT NOT NULL,               -- 新洗法一名称
+    new_method_2     TEXT NOT NULL,               -- 新洗法二名称
+    status           TEXT NOT NULL,               -- active|completed（三种有效实测齐全且同单后 completed）
+    result_json      TEXT,                        -- 缩水率差（百分点）对比结果快照
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    completed_at     TEXT
+);
+
+CREATE TABLE IF NOT EXISTS wash_claims (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    claim_no           TEXT NOT NULL UNIQUE,      -- 领样号 WL-000001（凭此号开洗/报测/报损）
+    round_id           TEXT NOT NULL REFERENCES wash_rounds(id) ON DELETE CASCADE,
+    role               TEXT NOT NULL CHECK (role IN ('original','new1','new2')),
+    method_name        TEXT NOT NULL,             -- 领样时该角色洗法名快照
+    order_id           TEXT NOT NULL REFERENCES orders(id),  -- 领样时所在工单（换单后旧号仍指向旧单）
+    segment_uid        TEXT NOT NULL,             -- 领用的试布段（segments.uid）
+    segment_client_id  TEXT,                      -- 试布段业务 id 快照
+    segment_name       TEXT,
+    segment_length_cm INTEGER,                   -- 试布标称段长（厘米）快照
+    line_no            INTEGER NOT NULL DEFAULT 1,-- 领取批次：首领=1；同单补样沿用；整轮换单递增
+    replaces_claim_id  INTEGER REFERENCES wash_claims(id),  -- 同单补样时指向被报损的旧领样
+    is_current         INTEGER NOT NULL DEFAULT 1,-- 是否为本角色当前有效领样（补样/换单后旧号置 0）
+    status             TEXT NOT NULL,
+                          -- held=已领样待开洗；washing=已登记开洗；measured=已报长度（每号一份）；
+                          -- damaged=报损即停用；disabled=整轮换单后旧领样号停用
+    wash_started_at    TEXT,                      -- 登记开洗时间（非空表示布已下水，换单后也不可再领）
+    damage_reason      TEXT,
+    damaged_at         TEXT,
+    disabled_reason    TEXT,                      -- switched_order|...
+    disabled_at        TEXT,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wash_measurements (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    claim_id          INTEGER NOT NULL UNIQUE REFERENCES wash_claims(id) ON DELETE CASCADE,  -- 每号只记一份
+    length_before_mm  INTEGER NOT NULL CHECK (length_before_mm > 0),  -- 洗前长度（正整数毫米）
+    length_after_mm   INTEGER NOT NULL CHECK (length_after_mm > 0),   -- 洗后长度（正整数毫米）
+    shrinkage_pct     REAL NOT NULL,              -- (before-after)/before*100 快照
+    note              TEXT,
+    operator          TEXT,
+    reported_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wash_events (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    round_id     TEXT NOT NULL REFERENCES wash_rounds(id) ON DELETE CASCADE,
+    seq          INTEGER NOT NULL,
+    type         TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    UNIQUE(round_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_wash_claims_round ON wash_claims(round_id, role);
+CREATE INDEX IF NOT EXISTS idx_wash_claims_segment ON wash_claims(segment_uid);
+CREATE INDEX IF NOT EXISTS idx_wash_rounds_order ON wash_rounds(order_id);
+CREATE INDEX IF NOT EXISTS idx_wash_events_round ON wash_events(round_id, seq);
+
+-- 硬约束：同一块试布至多被一个“仍占用或已消耗/报损”的领样持有。
+-- 换单停用且从未开洗（wash_started_at IS NULL）的旧样释放，可被新轮次再领；
+-- 已开洗/已实测/已报损的领样持续占位，保证“已开洗或报损的试布不能再领”。
+CREATE UNIQUE INDEX IF NOT EXISTS ux_wash_claim_segment_live
+    ON wash_claims(segment_uid)
+    WHERE status IN ('held','washing','measured','damaged')
+       OR (status = 'disabled' AND wash_started_at IS NOT NULL);
+
+-- 每个轮次、每个洗法角色至多有一个当前有效领样（补样/换单后旧号 is_current=0）。
+CREATE UNIQUE INDEX IF NOT EXISTS ux_wash_round_role_current
+    ON wash_claims(round_id, role) WHERE is_current = 1;
 """
 
 

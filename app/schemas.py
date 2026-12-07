@@ -96,3 +96,144 @@ class ScrapIn(BaseModel):
     )
     at_cm: Optional[StrictInt] = Field(default=None, ge=0, description="报废块内坐标；缺省用当前游标")
     reason: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# 试洗对比（两种新洗法 vs 原洗法，同批试布对照）
+# ---------------------------------------------------------------------------
+
+WashRole = Literal["original", "new1", "new2"]
+
+_WASH_ROUND_EXAMPLE = {
+    "title": "两种新洗法对比-批次001",
+    "original_method": "常规水洗 40℃",
+    "new_method_1": "酵素洗 35℃",
+    "new_method_2": "低温轻柔洗 25℃",
+    "order_id": "ord_xxxxxxxxxxxx",
+    "claims": [
+        {"role": "original", "segment_id": "c1"},
+        {"role": "new1", "segment_id": "c2"},
+        {"role": "new2", "segment_id": "c3"},
+    ],
+}
+
+
+class WashClaimSpec(BaseModel):
+    """一块试布与一个洗法角色的对应。"""
+
+    role: WashRole = Field(..., description="洗法角色：original=原洗法，new1/new2=两种新洗法")
+    segment_id: str = Field(
+        ..., min_length=1, max_length=100,
+        description="完工工单内试布段的业务 id（segments[].id）或服务端 uid",
+    )
+
+
+class WashClaimsSelection(BaseModel):
+    """建轮/换单时的三块领样选择；省略 claims 则由系统按段顺序自动挑前三块可领试布。"""
+
+    claims: Optional[list[WashClaimSpec]] = Field(
+        default=None, min_length=3, max_length=3,
+        description="恰好三块：original/new1/new2 各一块且 segment_id 互不相同；"
+        "缺省=系统自动分配该工单前三块未被占用的未报废试布",
+    )
+
+    @model_validator(mode="after")
+    def _check_claims(self) -> "WashClaimsSelection":
+        if self.claims is not None:
+            roles = [c.role for c in self.claims]
+            if sorted(roles) != ["new1", "new2", "original"]:
+                raise ValueError("claims 必须恰好包含 original、new1、new2 三个角色各一块")
+            seg_ids = [c.segment_id for c in self.claims]
+            if len(set(seg_ids)) != len(seg_ids):
+                raise ValueError("同一次领样的三块试布 segment_id 不能重复（不能占同一块）")
+        return self
+
+
+class WashRoundCreate(WashClaimsSelection):
+    model_config = ConfigDict(json_schema_extra={"example": _WASH_ROUND_EXAMPLE})
+
+    title: Optional[str] = Field(default=None, max_length=120, description="轮次标题，可省略")
+    original_method: str = Field(..., min_length=1, max_length=60, description="原洗法名称（每轮填写）")
+    new_method_1: str = Field(..., min_length=1, max_length=60, description="第一种新洗法名称")
+    new_method_2: str = Field(..., min_length=1, max_length=60, description="第二种新洗法名称")
+    order_id: str = Field(..., min_length=1, max_length=64, description="来源【完工工单】id")
+
+    @model_validator(mode="after")
+    def _strip_text(self) -> "WashRoundCreate":
+        for fname in ("original_method", "new_method_1", "new_method_2"):
+            value = getattr(self, fname).strip()
+            if not value:
+                raise ValueError("洗法名称不能为空白")
+            setattr(self, fname, value)
+        if self.title is not None:
+            self.title = self.title.strip() or None
+        return self
+
+
+class WashStartIn(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"example": {"operator": "洗工-阿珍"}})
+
+    operator: Optional[str] = Field(default=None, max_length=60, description="开洗登记人（可选，入事件流）")
+    note: Optional[str] = Field(default=None, max_length=200, description="备注")
+
+
+class WashMeasurementIn(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {"length_before_mm": 1000, "length_after_mm": 970, "operator": "量布-阿强",
+                        "note": "平摊测量，取三次均值"}
+        }
+    )
+
+    length_before_mm: StrictInt = Field(
+        ..., ge=1, le=10_000_000, description="洗前长度（正整数毫米）"
+    )
+    length_after_mm: StrictInt = Field(
+        ..., ge=1, le=10_000_000, description="洗后长度（正整数毫米）"
+    )
+    note: Optional[str] = Field(default=None, max_length=200, description="测量备注")
+    operator: Optional[str] = Field(default=None, max_length=60, description="测量人（可选）")
+
+
+class WashDamageIn(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"reason": "开洗前发现边角脱线破损", "operator": "洗工-阿珍"}}
+    )
+
+    reason: Optional[str] = Field(default=None, max_length=200, description="报损原因；报损即停用该领样号")
+    operator: Optional[str] = Field(default=None, max_length=60, description="报损人（可选）")
+
+
+class WashReplenishIn(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"role": "new2", "segment_id": "c4", "reason": "换一块同批试布补样"}}
+    )
+
+    role: WashRole = Field(..., description="待补的洗法角色（其当前领样号须已报损）")
+    segment_id: Optional[str] = Field(
+        default=None, min_length=1, max_length=100,
+        description="从原工单换领的新试布段 id/uid；省略则自动挑原工单下一块可领试布",
+    )
+    reason: Optional[str] = Field(default=None, max_length=200, description="补样原因")
+    operator: Optional[str] = Field(default=None, max_length=60, description="经办人（可选）")
+
+
+class WashSwitchOrderIn(WashClaimsSelection):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "order_id": "ord_yyyyyyyyyyyy",
+                "operator": "织坊主管",
+                "note": "原工单样布混用，整轮换到另一张完工工单重做",
+                "claims": [
+                    {"role": "original", "segment_id": "c1"},
+                    {"role": "new1", "segment_id": "c2"},
+                    {"role": "new2", "segment_id": "c3"},
+                ],
+            }
+        }
+    )
+
+    order_id: str = Field(..., min_length=1, max_length=64, description="换用的另一张【完工工单】id")
+    operator: Optional[str] = Field(default=None, max_length=60, description="经办人（可选）")
+    note: Optional[str] = Field(default=None, max_length=200, description="换单原因")
